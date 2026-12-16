@@ -12,6 +12,8 @@ from pathlib import Path
 from urllib.parse import quote
 import os
 import sqlite3
+import time
+from threading import Lock
 from typing import Callable
 
 import numpy as np
@@ -24,6 +26,10 @@ TIMEFRAMES = {"5-minute": "5min", "15-minute": "15min"}
 INITIAL_CAPITAL = 1_000_000.0
 RISK_FRACTION = 0.01
 SLIPPAGE_BPS_PER_SIDE = 5.0
+RISK_REWARD = 3.0
+MIN_OOS_WIN_RATE = 70.0
+_REQUEST_LOCK = Lock()
+_LAST_REQUEST_AT = 0.0
 
 
 class UpstoxRateLimitError(RuntimeError):
@@ -47,6 +53,25 @@ def _connection():
             open REAL, high REAL, low REAL, close REAL, volume REAL, oi REAL,
             PRIMARY KEY(instrument_key,timeframe,timestamp))""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_candles_key_tf ON candles(instrument_key,timeframe,timestamp)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS paper_setups (
+            instrument_key TEXT NOT NULL, symbol TEXT NOT NULL, strategy TEXT NOT NULL,
+            timeframe TEXT NOT NULL, oos_trades INTEGER NOT NULL, oos_win_rate REAL NOT NULL,
+            oos_expectancy REAL NOT NULL, oos_average_r REAL NOT NULL,
+            PRIMARY KEY(instrument_key,strategy,timeframe))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS paper_positions (
+            signal_id TEXT PRIMARY KEY, instrument_key TEXT NOT NULL, symbol TEXT NOT NULL,
+            strategy TEXT NOT NULL, timeframe TEXT NOT NULL, side INTEGER NOT NULL,
+            signal_time TEXT NOT NULL, state TEXT NOT NULL, entry_time TEXT, entry REAL,
+            stop REAL, target REAL, quantity INTEGER, last_checked TEXT,
+            exit_time TEXT, exit REAL, exit_reason TEXT, net_pnl REAL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS paper_armed (
+            instrument_key TEXT NOT NULL, symbol TEXT NOT NULL, strategy TEXT NOT NULL,
+            timeframe TEXT NOT NULL, side INTEGER NOT NULL, signal_time TEXT NOT NULL,
+            support REAL, resistance REAL, oos_trades INTEGER NOT NULL,
+            oos_win_rate REAL NOT NULL, oos_expectancy REAL NOT NULL,
+            armed_at TEXT NOT NULL,
+            PRIMARY KEY(instrument_key,strategy,timeframe))""")
         yield conn
         conn.commit()
     except Exception:
@@ -57,9 +82,22 @@ def _connection():
 
 
 def _download_1m(instrument_key: str, start: date, end: date) -> pd.DataFrame:
-    """Fetch one bounded date range from Upstox Historical Candle V3."""
-    url = ("https://api.upstox.com/v3/historical-candle/" +
-           f"{quote(instrument_key, safe='')}/minutes/1/{end.isoformat()}/{start.isoformat()}")
+    """Fetch history, using Upstox's intraday endpoint for the current session."""
+    global _LAST_REQUEST_AT
+    # Protect the documented rolling 30-minute historical-data limit. This
+    # also spaces large all-market scans so they do not burst the user's API.
+    with _REQUEST_LOCK:
+        wait = 1.1 - (time.monotonic() - _LAST_REQUEST_AT)
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_REQUEST_AT = time.monotonic()
+    encoded_key = quote(instrument_key, safe="")
+    today = pd.Timestamp.now(tz="Asia/Kolkata").date()
+    if start == end == today:
+        url = f"https://api.upstox.com/v3/historical-candle/intraday/{encoded_key}/minutes/1"
+    else:
+        url = ("https://api.upstox.com/v3/historical-candle/" +
+               f"{encoded_key}/minutes/1/{end.isoformat()}/{start.isoformat()}")
     response = requests.get(url, headers=headers(), timeout=45)
     if response.status_code == 429:
         raise UpstoxRateLimitError("Upstox historical API rate limit reached (HTTP 429). The scan stopped to protect access; cached candles are safe to reuse after the limit window resets.")
@@ -79,7 +117,7 @@ def _download_1m(instrument_key: str, start: date, end: date) -> pd.DataFrame:
 
 def load_intraday(instrument_key: str, start: date, end: date,
                   refresh: bool = True) -> pd.DataFrame:
-    """Load persistent 1-minute candles, downloading missing history and recent updates."""
+    """Load cached candles, fetching only missing history and the latest day forward."""
     if start > end:
         raise ValueError("Start date must be on or before end date.")
     with _connection() as conn:
@@ -95,15 +133,24 @@ def load_intraday(instrument_key: str, start: date, end: date,
         ranges.append((start, end))
     elif first.date() > start:
         ranges.append((start, min(end, first.date() - timedelta(days=1))))
-    if refresh and last is not None and last.date() < end:
-        update_start = max(start, last.date() - timedelta(days=2))
+    if refresh and last is not None:
+        # The API accepts date bounds, not a timestamp. Re-fetch only the latest
+        # cached day so an in-progress session can receive newer candles; the
+        # primary key upsert keeps old rows and appends only new timestamps.
+        update_start = max(start, last.date())
         if update_start <= end:
             ranges.append((update_start, end))
     for range_start, range_end in ranges:
         cursor = range_start
         while cursor <= range_end:
             month_end = date(cursor.year, cursor.month, calendar.monthrange(cursor.year, cursor.month)[1])
-            chunk_end = min(range_end, month_end)
+            current_day = pd.Timestamp.now(tz="Asia/Kolkata").date()
+            if cursor < current_day <= range_end:
+                chunk_end = min(range_end, month_end, current_day - timedelta(days=1))
+            elif cursor == current_day:
+                chunk_end = current_day
+            else:
+                chunk_end = min(range_end, month_end)
             fresh = _download_1m(instrument_key, cursor, chunk_end)
             if not fresh.empty:
                 records = [
@@ -190,8 +237,10 @@ def signal_series(frame: pd.DataFrame, strategy: str, timeframe: str = "5-minute
         long = (d.close > d.vwap) & (d.close.shift(1) <= d.vwap.shift(1))
         short = (d.close < d.vwap) & (d.close.shift(1) >= d.vwap.shift(1))
     elif strategy == "ORB":
-        long = (d.close > d.orb_high) & (d.close.shift(1) <= d.orb_high.shift(1)) & (d.timestamp.dt.hour * 60 + d.timestamp.dt.minute >= 570)
-        short = (d.close < d.orb_low) & (d.close.shift(1) >= d.orb_low.shift(1)) & (d.timestamp.dt.hour * 60 + d.timestamp.dt.minute >= 570)
+        long = ((d.close > d.orb_high) & (d.close.shift(1) <= d.orb_high.shift(1)) &
+                (d.close > d.prev_high) & (d.timestamp.dt.hour * 60 + d.timestamp.dt.minute >= 570))
+        short = ((d.close < d.orb_low) & (d.close.shift(1) >= d.orb_low.shift(1)) &
+                 (d.close < d.prev_low) & (d.timestamp.dt.hour * 60 + d.timestamp.dt.minute >= 570))
     elif strategy == "SMC":
         # Confirmed rolling swing break with directional candle body; rolling levels exclude current bar.
         long = (d.close > d.prior_high) & (d.close > d.open)
@@ -208,6 +257,24 @@ def signal_series(frame: pd.DataFrame, strategy: str, timeframe: str = "5-minute
     else:
         raise ValueError(f"Unknown strategy: {strategy}")
     return pd.Series(np.select([long.fillna(False), short.fillna(False)], [1, -1], default=0), index=d.index, dtype="int64")
+
+
+def risk_levels(row: pd.Series, entry: float, side_code: int, strategy: str) -> tuple[float, float]:
+    """Return stop and 3R target; ORB stops use prior-session S/R and opening range."""
+    atr_gap = max(float(row.atr) * 1.25, entry * 0.001)
+    gap = atr_gap
+    if strategy == "ORB":
+        if side_code > 0:
+            support = max(float(row.prev_high), float(row.orb_high))
+            level_gap = entry - support
+        else:
+            resistance = min(float(row.prev_low), float(row.orb_low))
+            level_gap = resistance - entry
+        if np.isfinite(level_gap) and level_gap >= entry * 0.001:
+            gap = level_gap
+    stop = entry - gap if side_code > 0 else entry + gap
+    target = entry + RISK_REWARD * gap if side_code > 0 else entry - RISK_REWARD * gap
+    return stop, target
 
 
 def _trade_cost(entry: float, exit_price: float, quantity: int, side_code: int) -> float:
@@ -228,7 +295,7 @@ def backtest(frame: pd.DataFrame, symbol: str, strategy: str, timeframe: str,
              initial_capital: float = INITIAL_CAPITAL, risk_fraction: float = RISK_FRACTION,
              costs: bool = True) -> pd.DataFrame:
     """Single-symbol chronological simulation with next-bar fills and stop-first exits."""
-    d = _prepare(frame)
+    d = _prepare(frame, opening_bars=3 if timeframe == "5-minute" else 1)
     signals = signal_series(frame, strategy, timeframe)
     trades: list[dict] = []
     i = 0
@@ -243,9 +310,8 @@ def backtest(frame: pd.DataFrame, symbol: str, strategy: str, timeframe: str,
         entry_bar = d.iloc[entry_i]
         side = "LONG" if side_code > 0 else "SHORT"
         fill = float(entry_bar.open)
-        stop_gap = max(float(row.atr) * 1.25, fill * 0.001)
-        stop = fill - stop_gap if side_code > 0 else fill + stop_gap
-        target = fill + 2 * stop_gap if side_code > 0 else fill - 2 * stop_gap
+        stop, target = risk_levels(row, fill, side_code, strategy)
+        stop_gap = abs(fill - stop)
         risk_budget = max(0.0, equity) * risk_fraction
         quantity = max(0, int(min(risk_budget / stop_gap, equity / fill))) if fill > 0 else 0
         if quantity == 0:
@@ -333,14 +399,15 @@ def run_universe(universe: pd.DataFrame, strategies: list[str], start: date, end
         try:
             minute = load_intraday(str(key), start, end)
             candles = aggregate_candles(minute, interval)
-            if len(candles) < 40:
-                raise ValueError(f"Only {len(candles)} aggregated candles; at least 40 are needed.")
+            minimum_bars = 5 if strategies == ["ORB"] else 40
+            if len(candles) < minimum_bars:
+                raise ValueError(f"Only {len(candles)} aggregated candles; at least {minimum_bars} are needed for this scan.")
             cut = int(len(candles) * 0.7)
             split_at = pd.Timestamp(candles.timestamp.iloc[cut])
             for strategy in strategies:
                 outcome = backtest(candles, str(symbol), strategy, timeframe, costs=costs)
                 ins, oos = split_metrics(outcome, split_at)
-                summaries.append({"symbol": symbol, "strategy": strategy, "timeframe": timeframe,
+                summaries.append({"symbol": symbol, "instrument_key": str(key), "strategy": strategy, "timeframe": timeframe,
                     "bars": len(candles), "data_start": pd.Timestamp(candles.timestamp.iloc[0]).isoformat(),
                     "data_end": pd.Timestamp(candles.timestamp.iloc[-1]).isoformat(), "split_at": split_at.isoformat(),
                     "is_trades": ins["trades"], "is_net_pnl": ins["net_pnl"],
@@ -360,7 +427,9 @@ def run_universe(universe: pd.DataFrame, strategies: list[str], start: date, end
             summaries.append({"symbol": symbol, "strategy": "", "timeframe": timeframe,
                               "bars": 0, "error": str(exc)[:300]})
         if progress:
-            progress(number, len(jobs), str(symbol), "error" if summaries and summaries[-1].get("error") else "complete")
+            error_text = summaries[-1].get("error", "") if summaries else ""
+            status = f"error: {error_text[:180]}" if error_text else "complete"
+            progress(number, len(jobs), str(symbol), status)
         if rate_limited:
             for skipped_number, (skipped_symbol, _) in enumerate(jobs[number:], number + 1):
                 summaries.append({"symbol": skipped_symbol, "strategy": "", "timeframe": timeframe,
@@ -376,4 +445,140 @@ def run_universe(universe: pd.DataFrame, strategies: list[str], start: date, end
         summary = summary.merge(totals[["strategy", "rank"]], on="strategy", how="left")
     trade_frame = pd.concat(trades, ignore_index=True) if trades else pd.DataFrame()
     return summary, trade_frame
+
+
+def qualify_setups(summary: pd.DataFrame, min_oos_trades: int = 30) -> pd.DataFrame:
+    """Select stock/strategy pairs by held-out win rate and positive expectancy."""
+    if summary.empty:
+        return pd.DataFrame()
+    needed = {"instrument_key", "symbol", "strategy", "timeframe", "oos_trades",
+              "oos_win_rate_%", "oos_expectancy", "oos_average_r"}
+    if not needed.issubset(summary.columns):
+        return pd.DataFrame()
+    frame = summary.copy()
+    frame["oos_trades"] = pd.to_numeric(frame.oos_trades, errors="coerce").fillna(0)
+    frame["oos_win_rate_%"] = pd.to_numeric(frame["oos_win_rate_%"], errors="coerce").fillna(0)
+    frame["oos_expectancy"] = pd.to_numeric(frame.oos_expectancy, errors="coerce").fillna(0)
+    qualified = frame[(frame.oos_trades >= min_oos_trades) &
+                      (frame["oos_win_rate_%"] >= MIN_OOS_WIN_RATE) &
+                      (frame.oos_expectancy > 0)].copy()
+    return qualified.sort_values(["oos_win_rate_%", "oos_trades", "oos_expectancy"],
+                                 ascending=[False, False, False]).reset_index(drop=True)
+
+
+def save_qualified_setups(summary: pd.DataFrame) -> int:
+    """Replace the worker's approved paper-trading universe with scan results."""
+    cols = ["instrument_key", "symbol", "strategy", "timeframe", "oos_trades",
+            "oos_win_rate_%", "oos_expectancy", "oos_average_r"]
+    with _connection() as conn:
+        conn.execute("DELETE FROM paper_setups")
+        if summary.empty:
+            return 0
+        rows = [(str(r.instrument_key), str(r.symbol), str(r.strategy), str(r.timeframe),
+                 int(r.oos_trades), float(r["oos_win_rate_%"]), float(r.oos_expectancy),
+                 float(r.oos_average_r)) for _, r in summary[cols].iterrows()]
+        conn.executemany("INSERT INTO paper_setups VALUES(?,?,?,?,?,?,?,?)", rows)
+    return len(summary)
+
+
+def paper_positions() -> pd.DataFrame:
+    """Return the persisted simulation ledger for display in the app."""
+    with _connection() as conn:
+        return pd.read_sql_query("""SELECT symbol,strategy,timeframe,side,state,signal_time,
+            entry_time,entry,stop,target,quantity,exit_time,exit,exit_reason,net_pnl
+            FROM paper_positions ORDER BY created_at DESC""", conn)
+
+
+def qualified_setups(strategy: str = "ORB", timeframe: str | None = None) -> pd.DataFrame:
+    """Read previously qualified stock/strategy pairs for live setup scanning."""
+    sql = """SELECT instrument_key,symbol,strategy,timeframe,oos_trades,
+        oos_win_rate AS "oos_win_rate_%",oos_expectancy,oos_average_r
+        FROM paper_setups WHERE strategy=?"""
+    params: list[object] = [strategy]
+    if timeframe:
+        sql += " AND timeframe=?"
+        params.append(timeframe)
+    sql += " ORDER BY oos_win_rate DESC,oos_trades DESC"
+    with _connection() as conn:
+        return pd.read_sql_query(sql, conn, params=params)
+
+
+def scan_orb_setups(universe: pd.DataFrame, timeframe: str,
+                    progress: Callable[[int, int, str, str], None] | None = None
+                    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Find today's latest completed ORB breakout among historically qualified stocks."""
+    interval = 5 if timeframe == "5-minute" else 15 if timeframe == "15-minute" else 0
+    if not interval:
+        raise ValueError("Timeframe must be 5-minute or 15-minute.")
+    now = pd.Timestamp.now(tz="Asia/Kolkata")
+    today = now.date()
+    start = today - timedelta(days=7)
+    candidates: list[dict] = []
+    errors: list[dict] = []
+    jobs = list(universe.drop_duplicates("instrument_key").itertuples(index=False))
+    for number, item in enumerate(jobs, 1):
+        symbol, key = str(item.symbol), str(item.instrument_key)
+        result = "no current signal"
+        try:
+            minute = load_intraday(key, start, today)
+            candles = aggregate_candles(minute, interval)
+            prepared = _prepare(candles, opening_bars=3 if interval == 5 else 1)
+            closed = prepared[prepared.timestamp + pd.to_timedelta(interval, unit="m") <= now].copy().reset_index(drop=True)
+            todays = closed[closed.timestamp.dt.date.eq(today)]
+            if not todays.empty:
+                signals = signal_series(closed, "ORB", timeframe)
+                indices = [i for i in todays.index if int(signals.iloc[i]) != 0]
+                if indices:
+                    idx = indices[-1]
+                    row = closed.iloc[idx]
+                    candidate = universe[universe.instrument_key.astype(str).eq(key)].iloc[0]
+                    side = int(signals.iloc[idx])
+                    trade_count = int(candidate.oos_trades) if pd.notna(candidate.get("oos_trades")) else 0
+                    win_rate = float(candidate["oos_win_rate_%"]) if pd.notna(candidate.get("oos_win_rate_%")) else float("nan")
+                    expectancy = float(candidate.oos_expectancy) if pd.notna(candidate.get("oos_expectancy")) else float("nan")
+                    candidates.append({
+                        "symbol": symbol, "instrument_key": key, "strategy": "ORB", "timeframe": timeframe,
+                        "side": side, "direction": "LONG" if side > 0 else "SHORT",
+                        "signal_time": row.timestamp.isoformat(), "signal_close": float(row.close),
+                        "opening_range_high": float(row.orb_high), "opening_range_low": float(row.orb_low),
+                        "prior_support": float(row.prev_low), "prior_resistance": float(row.prev_high),
+                        "oos_trades": trade_count, "oos_win_rate_%": win_rate,
+                        "oos_expectancy": expectancy,
+                        "historically_qualified": bool(candidate.get("historically_qualified", trade_count > 0)),
+                    })
+                    result = "LONG setup" if side > 0 else "SHORT setup"
+        except UpstoxRateLimitError:
+            errors.append({"symbol": symbol, "error": "Upstox rate limit reached; ORB scan stopped."})
+            if progress:
+                progress(number, len(jobs), symbol, "rate limited")
+            break
+        except Exception as exc:
+            errors.append({"symbol": symbol, "error": str(exc)[:300]})
+            result = "error"
+        if progress:
+            progress(number, len(jobs), symbol, result)
+    return pd.DataFrame(candidates), pd.DataFrame(errors)
+
+
+def save_armed_orb_setups(selected: pd.DataFrame) -> int:
+    """Replace the background worker's user-selected ORB watchlist."""
+    with _connection() as conn:
+        conn.execute("DELETE FROM paper_armed")
+        if selected.empty:
+            return 0
+        now = pd.Timestamp.now(tz="Asia/Kolkata").isoformat()
+        rows = [(str(r.instrument_key), str(r.symbol), "ORB", str(r.timeframe), int(r.side),
+                 str(r.signal_time), float(r.prior_support), float(r.prior_resistance),
+                 int(r.oos_trades), float(r["oos_win_rate_%"]), float(r.oos_expectancy), now)
+                for _, r in selected.iterrows()]
+        conn.executemany("INSERT INTO paper_armed VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    return len(selected)
+
+
+def armed_orb_setups() -> pd.DataFrame:
+    """Read the user's selected ORB directions."""
+    with _connection() as conn:
+        return pd.read_sql_query("""SELECT symbol,CASE WHEN side>0 THEN 'LONG' ELSE 'SHORT' END AS direction,timeframe,signal_time,
+            prior_support,prior_resistance,oos_win_rate AS "oos_win_rate_%"
+            FROM paper_armed ORDER BY symbol""", conn)
 
