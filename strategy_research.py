@@ -579,6 +579,6 @@ def armed_orb_setups() -> pd.DataFrame:
     """Read the user's selected ORB directions."""
     with _connection() as conn:
         return pd.read_sql_query("""SELECT symbol,CASE WHEN side>0 THEN 'LONG' ELSE 'SHORT' END AS direction,timeframe,signal_time,
-            prior_support,prior_resistance,oos_win_rate AS "oos_win_rate_%"
+            support AS prior_support,resistance AS prior_resistance,oos_win_rate AS "oos_win_rate_%"
             FROM paper_armed ORDER BY symbol""", conn)
 
