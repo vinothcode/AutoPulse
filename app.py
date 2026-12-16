@@ -76,7 +76,7 @@ else:
     st.metric("NSE cash equities", f"{len(selected):,}")
 
 c1, c2, c3, c4 = st.columns(4)
-timeframe = c1.selectbox("Signal timeframe", ["5-minute", "15-minute"])
+timeframe = c1.selectbox("Signal timeframe", ["1-minute", "5-minute", "15-minute"])
 cost_choice = c2.selectbox("Cost model", ["Estimated charges and slippage", "Gross, without costs"])
 strategies = c3.multiselect("Strategies", STRATEGIES, default=STRATEGIES)
 c4.number_input("Minimum held-out trades", min_value=10, max_value=500, value=30, step=10, key="minimum_oos_trades")

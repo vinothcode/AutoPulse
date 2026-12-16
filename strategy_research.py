@@ -22,7 +22,8 @@ import requests
 
 DB_PATH = Path(__file__).resolve().parent / "data" / "market_history.sqlite"
 STRATEGIES = ["VWAP", "ORB", "SMC", "EMA 9/20", "CPR/Camarilla", "Volume Breakout"]
-TIMEFRAMES = {"5-minute": "5min", "15-minute": "15min"}
+TIMEFRAME_MINUTES = {"1-minute": 1, "5-minute": 5, "15-minute": 15}
+TIMEFRAMES = {name: f"{minutes}min" for name, minutes in TIMEFRAME_MINUTES.items()}
 INITIAL_CAPITAL = 1_000_000.0
 RISK_FRACTION = 0.01
 SLIPPAGE_BPS_PER_SIDE = 5.0
@@ -34,6 +35,13 @@ _LAST_REQUEST_AT = 0.0
 
 class UpstoxRateLimitError(RuntimeError):
     """Raised when the research scan reaches the Upstox historical API limit."""
+
+
+def opening_range_bars(timeframe: str) -> int:
+    """Return the bar count needed to form a 15-minute opening range."""
+    if timeframe not in TIMEFRAME_MINUTES:
+        raise ValueError("Timeframe must be 1-minute, 5-minute, or 15-minute.")
+    return 15 // TIMEFRAME_MINUTES[timeframe]
 
 
 def headers() -> dict[str, str]:
@@ -178,8 +186,8 @@ def load_intraday(instrument_key: str, start: date, end: date,
 
 def aggregate_candles(minute: pd.DataFrame, minutes: int) -> pd.DataFrame:
     """Aggregate 1-minute data into exchange-session-aligned OHLCV candles."""
-    if minutes not in (5, 15):
-        raise ValueError("Only 5- and 15-minute candles are supported.")
+    if minutes not in (1, 5, 15):
+        raise ValueError("Only 1-, 5-, and 15-minute candles are supported.")
     if minute.empty:
         return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
     frame = minute.copy()
@@ -192,7 +200,7 @@ def aggregate_candles(minute: pd.DataFrame, minutes: int) -> pd.DataFrame:
         open=("open", "first"), high=("high", "max"), low=("low", "min"),
         close=("close", "last"), volume=("volume", "sum"),
     ).dropna(subset=["open", "high", "low", "close"])
-    last_start = "15:25" if minutes == 5 else "15:15"
+    last_start = {1: "15:29", 5: "15:25", 15: "15:15"}[minutes]
     out = out.iloc[out.index.indexer_between_time("09:15", last_start)]
     out.index.name = "timestamp"
     return out.reset_index()
@@ -232,7 +240,7 @@ def _prepare(frame: pd.DataFrame, opening_bars: int = 3) -> pd.DataFrame:
 
 def signal_series(frame: pd.DataFrame, strategy: str, timeframe: str = "5-minute") -> pd.Series:
     """Return -1/0/+1 signals, each known at that bar's close."""
-    d = _prepare(frame, opening_bars=3 if timeframe == "5-minute" else 1)
+    d = _prepare(frame, opening_bars=opening_range_bars(timeframe))
     if strategy == "VWAP":
         long = (d.close > d.vwap) & (d.close.shift(1) <= d.vwap.shift(1))
         short = (d.close < d.vwap) & (d.close.shift(1) >= d.vwap.shift(1))
@@ -295,7 +303,7 @@ def backtest(frame: pd.DataFrame, symbol: str, strategy: str, timeframe: str,
              initial_capital: float = INITIAL_CAPITAL, risk_fraction: float = RISK_FRACTION,
              costs: bool = True) -> pd.DataFrame:
     """Single-symbol chronological simulation with next-bar fills and stop-first exits."""
-    d = _prepare(frame, opening_bars=3 if timeframe == "5-minute" else 1)
+    d = _prepare(frame, opening_bars=opening_range_bars(timeframe))
     signals = signal_series(frame, strategy, timeframe)
     trades: list[dict] = []
     i = 0
@@ -387,9 +395,9 @@ def run_universe(universe: pd.DataFrame, strategies: list[str], start: date, end
                  timeframe: str, progress: Callable[[int, int, str, str], None] | None = None,
                  costs: bool = True) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Download/cache candles and evaluate all requested symbol/strategy jobs."""
-    interval = 5 if timeframe == "5-minute" else 15 if timeframe == "15-minute" else 0
+    interval = TIMEFRAME_MINUTES.get(timeframe, 0)
     if not interval:
-        raise ValueError("Timeframe must be 5-minute or 15-minute.")
+        raise ValueError("Timeframe must be 1-minute, 5-minute, or 15-minute.")
     if not strategies:
         raise ValueError("Select at least one strategy.")
     jobs = list(universe[["label", "instrument_key"]].itertuples(index=False, name=None))
@@ -399,7 +407,7 @@ def run_universe(universe: pd.DataFrame, strategies: list[str], start: date, end
         try:
             minute = load_intraday(str(key), start, end)
             candles = aggregate_candles(minute, interval)
-            minimum_bars = 5 if strategies == ["ORB"] else 40
+            minimum_bars = ({1: 20, 5: 5, 15: 5}[interval] if strategies == ["ORB"] else 40)
             if len(candles) < minimum_bars:
                 raise ValueError(f"Only {len(candles)} aggregated candles; at least {minimum_bars} are needed for this scan.")
             cut = int(len(candles) * 0.7)
@@ -507,9 +515,9 @@ def scan_orb_setups(universe: pd.DataFrame, timeframe: str,
                     progress: Callable[[int, int, str, str], None] | None = None
                     ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Find today's latest completed ORB breakout among historically qualified stocks."""
-    interval = 5 if timeframe == "5-minute" else 15 if timeframe == "15-minute" else 0
+    interval = TIMEFRAME_MINUTES.get(timeframe, 0)
     if not interval:
-        raise ValueError("Timeframe must be 5-minute or 15-minute.")
+        raise ValueError("Timeframe must be 1-minute, 5-minute, or 15-minute.")
     now = pd.Timestamp.now(tz="Asia/Kolkata")
     today = now.date()
     start = today - timedelta(days=7)
@@ -522,7 +530,7 @@ def scan_orb_setups(universe: pd.DataFrame, timeframe: str,
         try:
             minute = load_intraday(key, start, today)
             candles = aggregate_candles(minute, interval)
-            prepared = _prepare(candles, opening_bars=3 if interval == 5 else 1)
+            prepared = _prepare(candles, opening_bars=opening_range_bars(timeframe))
             closed = prepared[prepared.timestamp + pd.to_timedelta(interval, unit="m") <= now].copy().reset_index(drop=True)
             todays = closed[closed.timestamp.dt.date.eq(today)]
             if not todays.empty:

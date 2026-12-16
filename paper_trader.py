@@ -16,7 +16,8 @@ load_dotenv(APP_DIR / ".env", override=True)
 
 from strategy_research import (  # noqa: E402
     INITIAL_CAPITAL, RISK_FRACTION,
-    UpstoxRateLimitError, _connection, _prepare, _trade_cost, aggregate_candles, risk_levels,
+    TIMEFRAME_MINUTES, UpstoxRateLimitError, _connection, _prepare, _trade_cost,
+    aggregate_candles, opening_range_bars, risk_levels,
     load_intraday, signal_series,
 )
 
@@ -79,8 +80,8 @@ def _finish_position(conn, signal_id: str, entry: float, exit_price: float,
 def _process_pair(candidate: pd.Series, bars: pd.DataFrame, now: pd.Timestamp) -> None:
     instrument_key = str(candidate.instrument_key)
     symbol, strategy, timeframe = str(candidate.symbol), str(candidate.strategy), str(candidate.timeframe)
-    minutes = 5 if timeframe == "5-minute" else 15
-    d = _prepare(bars, opening_bars=3 if minutes == 5 else 1)
+    minutes = TIMEFRAME_MINUTES[timeframe]
+    d = _prepare(bars, opening_bars=opening_range_bars(timeframe))
     if d.empty:
         return
     now_local = now.tz_convert("Asia/Kolkata")
@@ -220,7 +221,7 @@ def run_once(log: logging.Logger) -> int:
             if minute.empty:
                 continue
             for _, candidate in setups[setups.instrument_key.eq(item.instrument_key)].iterrows():
-                bars = aggregate_candles(minute, 5 if candidate.timeframe == "5-minute" else 15)
+                bars = aggregate_candles(minute, TIMEFRAME_MINUTES[candidate.timeframe])
                 _process_pair(candidate, bars, now)
             processed += 1
         except UpstoxRateLimitError:

@@ -24,7 +24,7 @@ Upstox access tokens expire at 3:30 AM the following day. Replace the token in `
 ## Research behavior
 
 - Choose one NSE stock or the complete NSE cash-equity universe.
-- Aggregate cached 1-minute candles to 5-minute or 15-minute bars.
+- Use cached 1-minute bars directly or aggregate them to 5-minute or 15-minute bars.
 - Compare VWAP, ORB, SMC structure-break proxy, EMA 9/20, CPR/Camarilla, and Volume Breakout.
 - Signals use completed candles, next-bar-open entries, risk-based size, stop/target exits, and a chronological 70/30 in-sample/out-of-sample split.
 - ORB breakouts must clear both the opening range and previous-session high/low. Paper stops use the nearest valid prior-session/opening-range level; targets are 3R.
